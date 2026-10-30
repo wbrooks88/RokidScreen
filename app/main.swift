@@ -19,6 +19,8 @@ import CoreMedia
 import Metal
 import MetalKit
 import ScreenCaptureKit
+import ServiceManagement
+import IOKit.pwr_mgt
 import simd
 
 // MARK: Settings
@@ -541,17 +543,15 @@ final class App: NSObject, NSApplicationDelegate {
     var glassesID: CGDirectDisplayID = 0
     var pointerHidden = false
 
+    // The glasses' display, found by name
+    static func findGlasses() -> (NSScreen, CGDirectDisplayID)? {
+        guard let s = NSScreen.screens.first(where: { $0.localizedName.localizedCaseInsensitiveContains("rokid") }),
+              let id = (s.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value
+        else { return nil }
+        return (s, id)
+    }
+
     func applicationDidFinishLaunching(_ note: Notification) {
-        guard let screen = NSScreen.screens.first(where: { $0.localizedName.localizedCaseInsensitiveContains("rokid") }),
-              let id = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value
-        else {
-            print("[app] no Rokid display connected")
-            alert("Rokid glasses not found", "Plug the glasses into the Mac and open Rokid Screen again.")
-            NSApp.terminate(nil)
-            return
-        }
-        glassesID = id
-        print("[app] glasses display \(id) \"\(screen.localizedName)\" \(screen.frame)")
         imu.onTaps = { [weak self] n in
             switch n {
             case 2: self?.toggleHold()
@@ -563,10 +563,27 @@ final class App: NSObject, NSApplicationDelegate {
         // put the screen in front of you again
         imu.onConnect = { [weak self] connected in
             guard connected else { return }
+            self?.wakeDisplays()
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) { self?.renderer?.recenter() }
         }
         imu.start()
 
+        NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification,
+                                               object: nil, queue: .main) { [weak self] _ in self?.screensChanged() }
+        if let (screen, id) = Self.findGlasses() {
+            startGlasses(screen, id)
+        } else {
+            // Stays in the menu bar and starts when the glasses are plugged in
+            print("[app] waiting for the glasses")
+        }
+
+        makeMenuAndKeys()
+    }
+
+    // The glasses are here: cover them with the head-tracked screen
+    func startGlasses(_ screen: NSScreen, _ id: CGDirectDisplayID) {
+        glassesID = id
+        print("[app] glasses display \(id) \"\(screen.localizedName)\" \(screen.frame)")
         let device = MTLCreateSystemDefaultDevice()!
         self.device = device
         let cap = DesktopCapture(displayID: id, device: device)
@@ -609,10 +626,15 @@ final class App: NSObject, NSApplicationDelegate {
         cap.excludedWindowID = CGWindowID(panel.windowNumber)
 
         startCapture(cap, recenterAfter: 1.6)
-        NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification,
-                                               object: nil, queue: .main) { [weak self] _ in self?.screensChanged() }
         // 3D was on when the app last quit: switch the glasses back to it
         if UserDefaults.standard.bool(forKey: "stereo"), !isStereoDisplay { setGlassesMode(1) }
+    }
+
+    func makeMenuAndKeys() {
+        if !UserDefaults.standard.bool(forKey: "loginItemOffered") {
+            UserDefaults.standard.set(true, forKey: "loginItemOffered")
+            setOpenAtLogin(true)
+        }
 
         makeMenu()
         watchClicks()
@@ -645,6 +667,7 @@ final class App: NSObject, NSApplicationDelegate {
     func startCapture(_ cap: DesktopCapture, recenterAfter delay: Double) {
         cap.onFirstFrame = { [weak self] in
             guard let self, let panel = self.panel else { return }
+            self.view?.isPaused = false
             panel.orderFrontRegardless()
             cap.excludeOwnWindow()
             if !self.pointerHidden {
@@ -677,11 +700,17 @@ final class App: NSObject, NSApplicationDelegate {
     // The glasses switched between 2D and 3D (or another display change):
     // capture the desktop afresh at its new size
     func screensChanged() {
+        guard let (s, id) = Self.findGlasses() else { glassesGone(); return }
+        if renderer == nil {
+            // First time the glasses turn up since the app started
+            wakeDisplays()
+            startGlasses(s, id)
+            return
+        }
         // Plugged back in, the glasses may come back as a different display
-        if glassesScreen == nil,
-           let s = NSScreen.screens.first(where: { $0.localizedName.localizedCaseInsensitiveContains("rokid") }),
-           let id = (s.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value {
-            print("[app] glasses are display \(id) now")
+        if id != glassesID || capture == nil {
+            print("[app] glasses are display \(id)")
+            wakeDisplays()
             glassesID = id
             renderer?.screenFrame = .zero // capture afresh below
         }
@@ -712,6 +741,31 @@ final class App: NSObject, NSApplicationDelegate {
         }
         statusItem?.menu?.item(withTitle: "Curved Wide Screen")?.state = r.placement.stereo ? .on : .off
         startCapture(cap, recenterAfter: r.media != nil ? -1 : 0.3)
+    }
+
+    // Unplugged: stop covering anything and give the pointer back; the app
+    // waits in the menu bar for them to come back
+    func glassesGone() {
+        guard capture != nil else { return }
+        print("[app] glasses gone; waiting")
+        closeMedia()
+        capture?.stop()
+        capture = nil
+        panel?.orderOut(nil)
+        view?.isPaused = true
+        if pointerHidden {
+            showSystemPointer()
+            pointerHidden = false
+        }
+    }
+
+    // Plugging the glasses in counts as using the Mac: the displays wake
+    // (from display sleep; a Mac that is fully asleep doesn't see USB
+    // devices arrive)
+    func wakeDisplays() {
+        var id: IOPMAssertionID = 0
+        let r = IOPMAssertionDeclareUserActivity("Rokid glasses plugged in" as CFString, kIOPMUserActiveLocal, &id)
+        print("[app] waking the displays: \(r == kIOReturnSuccess ? "ok" : "error \(r)")")
     }
 
     // macOS picks a Retina 1920x540 for the 3D display; 3840x1080 at 1x
@@ -847,6 +901,9 @@ final class App: NSObject, NSApplicationDelegate {
         add("Play/Pause", "p", #selector(menuPause))
         add("Close Photo or Video", "w", #selector(menuClose))
         menu.addItem(.separator())
+        add("Open at Login", "", #selector(menuLogin))
+        menu.items.last?.state = SMAppService.mainApp.status == .enabled ? .on : .off
+        menu.addItem(.separator())
         add("Quit Rokid Screen", "q", #selector(menuQuit))
         item.menu = menu
         statusItem = item
@@ -856,6 +913,19 @@ final class App: NSObject, NSApplicationDelegate {
     @objc func menuSmaller() { resize(1 / 1.1) }
     @objc func menuHold() { toggleHold() }
     @objc func menuQuit() { NSApp.terminate(nil) }
+    @objc func menuLogin() { setOpenAtLogin(SMAppService.mainApp.status != .enabled) }
+
+    // Open at Login, so the app is waiting whenever the glasses get plugged in.
+    // On by default the first time the app runs
+    func setOpenAtLogin(_ on: Bool) {
+        do {
+            if on { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
+        } catch {
+            print("[app] open at login: \(error.localizedDescription)")
+        }
+        print("[app] open at login \(SMAppService.mainApp.status == .enabled ? "on" : "off")")
+        statusItem?.menu?.item(withTitle: "Open at Login")?.state = SMAppService.mainApp.status == .enabled ? .on : .off
+    }
 
     func toggleHold() {
         guard let r = renderer else { return }

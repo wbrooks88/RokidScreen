@@ -20,6 +20,10 @@ motion sensor).
 
 ## Install
 
+Requires macOS 14 or later (macOS 26 and 27 included) and Rokid Max 2
+glasses. The app waits in the menu bar and starts by itself when the
+glasses are plugged in; it adds itself to Open at Login the first time.
+
 Download the DMG from Releases, open it and drag **Rokid Screen** to
 Applications. Until the app is signed with a Developer ID, open it the first
 time with right-click → Open. Allow it under System Settings → Privacy &
@@ -27,8 +31,9 @@ Security → Screen & System Audio Recording when asked.
 
 ## Build
 
-Needs Xcode (for `actool`, which compiles the Icon Composer icon) and
-Homebrew's `libusb` (linked statically into the 2D/3D switch helper).
+Needs Xcode (for `actool`, which compiles the Icon Composer icon). The app
+is universal (Apple silicon and Intel) and runs on macOS 14 or later,
+including macOS 26 and 27.
 
 ```bash
 ./build.sh      # builds build/Rokid Screen.app and copies it to ~/Applications
@@ -42,7 +47,7 @@ Log: `~/Library/Logs/RokidScreen.log`.
 - `app/imu.swift`: IMU reader, orientation fusion, tap detection
 - `app/main.swift`: desktop capture, rendering (flat and curved, per-eye in 3D), menu, app
 - `app/media.swift`: spatial photo and video decoding
-- `tools/rokid-mode.c`: switches the glasses between 2D and 3D (vendor USB request); bundled in the app
+- `tools/rokid-mode.c`: switches the glasses between 2D and 3D (vendor USB request through IOKit); bundled in the app
 - `tools/rokid-probe.c`, `tools/rokid-hid.c`: USB and HID probes used to find the IMU
 - `icon/`: the icon (`AppIcon.icon`) and the drawn concepts it came from (`concepts.swift`)
 

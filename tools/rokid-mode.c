@@ -1,30 +1,55 @@
 // Read or set the Rokid glasses' display mode (0 = 2D, 1 = 3D side by side,
-// others vendor specific) with the vendor control requests Monado's driver uses.
-#include <libusb.h>
+// others vendor specific) with the vendor control requests Monado's driver
+// uses: 0x81 reads it back, 0x01 sets it (wValue = mode, wIndex = 1).
+// Plain IOKit, so it needs no libusb and runs on any macOS the app supports.
+#include <CoreFoundation/CoreFoundation.h>
+#include <IOKit/IOCFPlugIn.h>
+#include <IOKit/usb/IOUSBLib.h>
 #include <stdio.h>
 #include <stdlib.h>
 
+static IOUSBDeviceInterface **open_glasses(void) {
+	CFMutableDictionaryRef match = IOServiceMatching(kIOUSBDeviceClassName);
+	int vid = 0x04d2, pid = 0x2002;
+	CFDictionarySetValue(match, CFSTR(kUSBVendorID), CFNumberCreate(NULL, kCFNumberIntType, &vid));
+	CFDictionarySetValue(match, CFSTR(kUSBProductID), CFNumberCreate(NULL, kCFNumberIntType, &pid));
+	io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, match);
+	if (!svc) return NULL;
+	IOCFPlugInInterface **plug = NULL;
+	SInt32 score;
+	kern_return_t kr = IOCreatePlugInInterfaceForService(svc, kIOUSBDeviceUserClientTypeID,
+	                                                     kIOCFPlugInInterfaceID, &plug, &score);
+	IOObjectRelease(svc);
+	if (kr || !plug) return NULL;
+	IOUSBDeviceInterface **dev = NULL;
+	(*plug)->QueryInterface(plug, CFUUIDGetUUIDBytes(kIOUSBDeviceInterfaceID), (LPVOID *)&dev);
+	(*plug)->Release(plug);
+	return dev;
+}
+
 int main(int argc, char **argv) {
-	libusb_context *ctx;
-	libusb_init(&ctx);
-	libusb_device_handle *h = libusb_open_device_with_vid_pid(ctx, 0x04d2, 0x2002);
-	if (!h) { fprintf(stderr, "glasses not found\n"); return 1; }
+	IOUSBDeviceInterface **dev = open_glasses();
+	if (!dev) { fprintf(stderr, "glasses not found\n"); return 1; }
+	// Device requests on endpoint 0 need no exclusive open
 	unsigned char data[64] = {0};
-	int r = libusb_control_transfer(h, LIBUSB_ENDPOINT_IN | LIBUSB_REQUEST_TYPE_VENDOR | LIBUSB_RECIPIENT_DEVICE,
-	                                0x81, 0, 1, data, sizeof data, 1000);
-	if (r < 0) { printf("get mode: %s\n", libusb_error_name(r)); }
-	else {
-		printf("get mode (%d bytes):", r);
-		for (int i = 0; i < r; i++) printf(" %02x", data[i]);
-		printf("\nmode %d\n", data[1]);
-	}
+	IOUSBDevRequest get = {
+		.bmRequestType = USBmakebmRequestType(kUSBIn, kUSBVendor, kUSBDevice),
+		.bRequest = 0x81, .wValue = 0, .wIndex = 1, .wLength = sizeof data, .pData = data,
+	};
+	IOReturn r = (*dev)->DeviceRequest(dev, &get);
+	if (r) printf("get mode: 0x%x\n", r);
+	else printf("mode %d\n", data[1]);
+	int status = 0;
 	if (argc > 1) {
 		unsigned char one[1] = {1};
-		int mode = atoi(argv[1]);
-		r = libusb_control_transfer(h, LIBUSB_ENDPOINT_OUT | LIBUSB_REQUEST_TYPE_VENDOR | LIBUSB_RECIPIENT_DEVICE,
-		                            0x1, mode, 1, one, 1, 1000);
-		printf("set mode %d: %s\n", mode, r < 0 ? libusb_error_name(r) : "ok");
+		IOUSBDevRequest set = {
+			.bmRequestType = USBmakebmRequestType(kUSBOut, kUSBVendor, kUSBDevice),
+			.bRequest = 0x01, .wValue = (UInt16)atoi(argv[1]), .wIndex = 1, .wLength = 1, .pData = one,
+		};
+		r = (*dev)->DeviceRequest(dev, &set);
+		printf("set mode %s: %s\n", argv[1], r ? "failed" : "ok");
+		status = r ? 1 : 0;
 	}
-	libusb_close(h);
-	return 0;
+	(*dev)->Release(dev);
+	return status;
 }
