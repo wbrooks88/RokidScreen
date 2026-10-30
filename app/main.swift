@@ -739,10 +739,12 @@ final class App: NSObject, NSApplicationDelegate {
             renderer?.screenFrame = .zero // capture afresh below
         }
         guard let screen = glassesScreen, let r = renderer, let panel, let view, let device else { return }
-        if !savedMirrors.isEmpty, !isStereoDisplay, CACurrentMediaTimeCompat() - modeSwitchedAt < 30 {
-            // the configuration change brings another screensChanged
+        if !isStereoDisplay, !savedMirrors.isEmpty || !mirrorsWanted.isEmpty {
             restoreMirrors()
-            return
+            // and check again once the display has settled
+            for delay in [3.0, 8.0] {
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in self?.restoreMirrors() }
+            }
         }
         // Audio: the glasses' sound device comes and goes with the display
         renderer?.media?.refreshAudioRoute()
@@ -836,13 +838,28 @@ final class App: NSObject, NSApplicationDelegate {
         }
     }
 
+    // Back in 2D, the glasses may reconnect more than once, and each time
+    // macOS can drop the mirroring again: keep putting it back for a while
+    var mirrorsWanted: [(CGDirectDisplayID, CGDirectDisplayID)] = []
+    var mirrorsWantedUntil: Double = 0
+
     func restoreMirrors() {
-        guard !savedMirrors.isEmpty, !isStereoDisplay else { return }
-        let want = savedMirrors
-        savedMirrors = []
+        guard !isStereoDisplay else { return }
+        if !savedMirrors.isEmpty {
+            mirrorsWanted = savedMirrors
+            mirrorsWantedUntil = CACurrentMediaTimeCompat() + 20
+            savedMirrors = []
+        }
+        guard !mirrorsWanted.isEmpty, CACurrentMediaTimeCompat() < mirrorsWantedUntil else {
+            mirrorsWanted = []
+            return
+        }
+        let now = currentMirrors()
+        let missing = mirrorsWanted.filter { want in !now.contains { $0 == want } }
+        guard !missing.isEmpty else { return }
         var config: CGDisplayConfigRef?
         guard CGBeginDisplayConfiguration(&config) == .success else { return }
-        for (slave, master) in want { CGConfigureDisplayMirrorOfDisplay(config, slave, master) }
+        for (slave, master) in missing { CGConfigureDisplayMirrorOfDisplay(config, slave, master) }
         let err = CGCompleteDisplayConfiguration(config, .forSession)
         print("[app] mirroring restored: \(err == .success ? "ok" : "error \(err.rawValue)")")
     }
