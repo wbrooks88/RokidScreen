@@ -680,10 +680,34 @@ final class App: NSObject, NSApplicationDelegate {
             }
             if self.renderer?.media != nil { self.focusPanel() }
         }
-        // Capturing needs the window to exist (to leave it out) but not shown
-        panel?.orderOut(nil)
+        // Capturing needs the window to exist (to leave it out) but not shown;
+        // a photo or video on screen needs no capture, so it stays
+        if renderer?.media == nil {
+            panel?.orderOut(nil)
+        } else {
+            // Back after a 2D/3D switch with a video playing: show it now
+            view?.isPaused = false
+            panel?.orderFrontRegardless()
+            focusPanel()
+        }
         cap.start()
+        // After a display change ScreenCaptureKit sometimes starts a stream
+        // that never sends a frame: start over if nothing comes
+        captureAttempts += 1
+        let attempt = captureAttempts
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
+            guard let self, self.capture === cap, cap.texture == nil, attempt == self.captureAttempts,
+                  let device = self.device, let r = self.renderer, let panel = self.panel else { return }
+            print("[capture] no frames after 4 s; starting capture again")
+            cap.stop()
+            let fresh = DesktopCapture(displayID: self.glassesID, device: device)
+            fresh.excludedWindowID = CGWindowID(panel.windowNumber)
+            self.capture = fresh
+            r.capture = fresh
+            self.startCapture(fresh, recenterAfter: -1)
+        }
     }
+    var captureAttempts = 0
 
     var glassesScreen: NSScreen? {
         NSScreen.screens.first {
