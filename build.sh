@@ -12,7 +12,7 @@ MIN=14.0
 for arch in arm64 x86_64; do
     swiftc -O -target $arch-apple-macos$MIN -o "build/RokidScreen-$arch" app/*.swift \
         -framework AppKit -framework Metal -framework MetalKit -framework ScreenCaptureKit \
-        -framework IOKit -framework Carbon -framework CoreMedia -framework AVFoundation
+        -framework IOKit -framework Carbon -framework CoreMedia -framework AVFoundation -framework CoreAudio
 done
 lipo -create -output "$APP/Contents/MacOS/RokidScreen" build/RokidScreen-arm64 build/RokidScreen-x86_64
 mkdir -p "$APP/Contents/Resources"

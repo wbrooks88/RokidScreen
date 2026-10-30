@@ -10,6 +10,7 @@
 // File names and folders are never logged or remembered.
 
 import AVFoundation
+import CoreAudio
 import AppKit
 import CoreMedia
 import ImageIO
@@ -270,6 +271,30 @@ final class MediaSource {
               let tex else { return nil }
         backing.append(tex)
         return CVMetalTextureGetTexture(tex)
+    }
+
+    // The glasses' USB audio drops out with their display when switching to
+    // 3D, and the player can stay on the vanished device in silence: send
+    // it to whatever output macOS uses now
+    func refreshAudioRoute() {
+        guard let p = player else { return }
+        p.audioOutputDeviceUniqueID = Self.defaultOutputUID()
+        print("[media] audio to the current output")
+    }
+
+    static func defaultOutputUID() -> String? {
+        var dev = AudioDeviceID(0)
+        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        var addr = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+                                              mScope: kAudioObjectPropertyScopeGlobal,
+                                              mElement: kAudioObjectPropertyElementMain)
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &dev) == noErr
+        else { return nil }
+        var uid: Unmanaged<CFString>?
+        size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        addr.mSelector = kAudioDevicePropertyDeviceUID
+        guard AudioObjectGetPropertyData(dev, &addr, 0, nil, &size, &uid) == noErr else { return nil }
+        return uid?.takeRetainedValue() as String?
     }
 
     func togglePause() {

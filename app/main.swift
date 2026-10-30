@@ -739,6 +739,13 @@ final class App: NSObject, NSApplicationDelegate {
             renderer?.screenFrame = .zero // capture afresh below
         }
         guard let screen = glassesScreen, let r = renderer, let panel, let view, let device else { return }
+        if !savedMirrors.isEmpty, !isStereoDisplay, CACurrentMediaTimeCompat() - modeSwitchedAt < 30 {
+            // the configuration change brings another screensChanged
+            restoreMirrors()
+            return
+        }
+        // Audio: the glasses' sound device comes and goes with the display
+        renderer?.media?.refreshAudioRoute()
         if isStereoDisplay, let mode = CGDisplayCopyDisplayMode(glassesID), mode.width != 3840 { useFullWidthMode(); return }
         guard screen.frame != r.screenFrame || capture?.displayID != glassesID else { return }
         print("[app] glasses display now \(screen.frame)")
@@ -814,7 +821,37 @@ final class App: NSObject, NSApplicationDelegate {
     // 0: 2D, 1: 3D side by side, through the vendor request Monado uses
     var modeSwitchedAt: Double = -100
 
+    // Display mirroring as it was before switching to 3D (a mirrored display,
+    // the one it mirrors). 3D's double-wide mode can't be mirrored, so macOS
+    // drops it; it's put back once the glasses are in 2D again
+    var savedMirrors: [(CGDirectDisplayID, CGDirectDisplayID)] = []
+
+    func currentMirrors() -> [(CGDirectDisplayID, CGDirectDisplayID)] {
+        var ids = [CGDirectDisplayID](repeating: 0, count: 16)
+        var n: UInt32 = 0
+        CGGetOnlineDisplayList(16, &ids, &n)
+        return ids.prefix(Int(n)).compactMap { id in
+            let master = CGDisplayMirrorsDisplay(id)
+            return master != 0 ? (id, master) : nil
+        }
+    }
+
+    func restoreMirrors() {
+        guard !savedMirrors.isEmpty, !isStereoDisplay else { return }
+        let want = savedMirrors
+        savedMirrors = []
+        var config: CGDisplayConfigRef?
+        guard CGBeginDisplayConfiguration(&config) == .success else { return }
+        for (slave, master) in want { CGConfigureDisplayMirrorOfDisplay(config, slave, master) }
+        let err = CGCompleteDisplayConfiguration(config, .forSession)
+        print("[app] mirroring restored: \(err == .success ? "ok" : "error \(err.rawValue)")")
+    }
+
     func setGlassesMode(_ mode: Int) {
+        if mode == 1, !isStereoDisplay {
+            savedMirrors = currentMirrors()
+            if !savedMirrors.isEmpty { print("[app] remembering \(savedMirrors.count) mirrored display(s)") }
+        }
         modeSwitchedAt = CACurrentMediaTimeCompat()
         let tool = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/rokid-mode")
         let p = Process()
