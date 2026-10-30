@@ -834,6 +834,11 @@ final class App: NSObject, NSApplicationDelegate {
             }
             self.focusPanel()
         }
+        m.onFailure = { [weak self] why in
+            guard let self else { return }
+            if self.renderer?.media === m { self.closeMedia() }
+            self.alert("Can't play this file", why)
+        }
         m.open(url)
     }
 

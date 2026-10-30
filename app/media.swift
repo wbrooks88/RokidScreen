@@ -25,6 +25,9 @@ final class MediaSource {
     // Fraction of one eye's width; positive pushes the picture back
     private(set) var disparityAdjust: Float = 0
     var onReady: (() -> Void)?
+    // The file can't be shown: a reason fit for the person (no file name)
+    var onFailure: ((String) -> Void)?
+    private var statusObserver: NSKeyValueObservation?
 
     private var player: AVPlayer?
     private var flatOutput: AVPlayerItemVideoOutput?
@@ -69,7 +72,11 @@ final class MediaSource {
         DispatchQueue.global(qos: .userInitiated).async { [device] in
             let loaded = Self.loadPhoto(url, device: device)
             DispatchQueue.main.async {
-                guard let loaded else { print("[media] photo could not be read"); return }
+                guard let loaded else {
+                    print("[media] photo could not be read")
+                    self.onFailure?("This picture couldn't be read. Rokid Screen opens HEIC, JPEG, PNG and other images macOS can open.")
+                    return
+                }
                 self.left = loaded.0
                 self.right = loaded.1
                 self.isSpatial = loaded.1 != nil
@@ -140,7 +147,23 @@ final class MediaSource {
         player = p
         Task { @MainActor in
             let asset = item.asset
+            // Say why instead of failing silently: a container or codec
+            // macOS can't play (MKV, AVI, VP9, AV1 on older Macs...)
+            let playable = (try? await asset.load(.isPlayable)) ?? false
             let track = try? await asset.loadTracks(withMediaType: .video).first
+            let decodable = (try? await track?.load(.isDecodable)) ?? false
+            var codec = "?"
+            if let desc = try? await track?.load(.formatDescriptions).first {
+                let sub = CMFormatDescriptionGetMediaSubType(desc)
+                codec = String(bytes: [24, 16, 8, 0].map { UInt8((sub >> $0) & 0xff) }, encoding: .ascii) ?? "?"
+            }
+            guard playable, track != nil, decodable else {
+                print("[media] video not playable (playable \(playable), video track \(track != nil), codec \(codec), decodable \(decodable))")
+                onFailure?(track == nil && !playable
+                    ? "macOS can't open this kind of video file. Rokid Screen plays what QuickTime Player plays (MOV, MP4, M4V); MKV, AVI and WebM need converting first."
+                    : "macOS can't decode this video's format (\(codec.trimmingCharacters(in: .whitespaces))). Converting it to H.264 or HEVC (for example with HandBrake) will make it play.")
+                return
+            }
             let traits = (try? await track?.load(.mediaCharacteristics)) ?? []
             let formats = (try? await track?.load(.formatDescriptions)) ?? []
             isSpatial = traits.contains(.containsStereoMultiviewVideo)
@@ -161,7 +184,13 @@ final class MediaSource {
                 item.add(out)
                 flatOutput = out
             }
-            print("[media] video, \(isSpatial ? "spatial" : "2D")")
+            print("[media] video, \(isSpatial ? "spatial" : "2D"), codec \(codec)")
+            statusObserver = item.observe(\.status) { [weak self] item, _ in
+                guard item.status == .failed else { return }
+                let why = item.error?.localizedDescription ?? "unknown error"
+                print("[media] playback failed: \(why)")
+                DispatchQueue.main.async { self?.onFailure?("The video stopped playing: \(why)") }
+            }
             // Loop at the end
             loopObserver = NotificationCenter.default.addObserver(
                 forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak p] _ in
@@ -236,6 +265,7 @@ final class MediaSource {
     }
 
     func close() {
+        statusObserver = nil
         player?.pause()
         if let loopObserver { NotificationCenter.default.removeObserver(loopObserver) }
         player = nil
