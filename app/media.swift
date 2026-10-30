@@ -208,6 +208,7 @@ final class MediaSource {
                 p?.play()
             }
             followOutputChanges()
+            refreshAudioRoute()
             p.play()
             onReady?()
         }
@@ -274,31 +275,73 @@ final class MediaSource {
         return CVMetalTextureGetTexture(tex)
     }
 
-    // The glasses' USB audio drops out with their display when switching to
-    // 3D, and the player can stay on the vanished device in silence. Follow
-    // the Mac's sound output instead: whatever it is now, and whenever it's
-    // changed (Control Center → Sound)
+    // Sound goes to the glasses' own speakers (Will: always the Rokid),
+    // whatever the Mac's sound output is set to; elsewhere only when the
+    // glasses' sound device isn't there. Their USB audio drops out with the
+    // display during a 2D/3D switch, so this runs again whenever devices change
     func refreshAudioRoute() {
         guard let p = player else { return }
-        p.audioOutputDeviceUniqueID = Self.defaultOutputUID()
-        print("[media] audio to the current output")
+        if let rokid = Self.rokidOutputUID() {
+            p.audioOutputDeviceUniqueID = rokid
+            print("[media] audio to the glasses")
+        } else {
+            p.audioOutputDeviceUniqueID = Self.defaultOutputUID()
+            print("[media] glasses' audio not found; audio to the current output")
+        }
+    }
+
+    // The glasses' sound output, found by name
+    static func rokidOutputUID() -> String? {
+        var addr = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDevices,
+                                              mScope: kAudioObjectPropertyScopeGlobal,
+                                              mElement: kAudioObjectPropertyElementMain)
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size) == noErr
+        else { return nil }
+        var ids = [AudioDeviceID](repeating: 0, count: Int(size) / MemoryLayout<AudioDeviceID>.size)
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &ids) == noErr
+        else { return nil }
+        for id in ids {
+            // Has output channels?
+            var streams = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyStreams,
+                                                     mScope: kAudioDevicePropertyScopeOutput,
+                                                     mElement: kAudioObjectPropertyElementMain)
+            var sSize: UInt32 = 0
+            guard AudioObjectGetPropertyDataSize(id, &streams, 0, nil, &sSize) == noErr, sSize > 0 else { continue }
+            var name: Unmanaged<CFString>?
+            var nSize = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+            var nameAddr = AudioObjectPropertyAddress(mSelector: kAudioObjectPropertyName,
+                                                      mScope: kAudioObjectPropertyScopeGlobal,
+                                                      mElement: kAudioObjectPropertyElementMain)
+            guard AudioObjectGetPropertyData(id, &nameAddr, 0, nil, &nSize, &name) == noErr,
+                  let n = name?.takeRetainedValue() as String?, n.localizedCaseInsensitiveContains("rokid")
+            else { continue }
+            var uid: Unmanaged<CFString>?
+            var uSize = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+            var uidAddr = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyDeviceUID,
+                                                     mScope: kAudioObjectPropertyScopeGlobal,
+                                                     mElement: kAudioObjectPropertyElementMain)
+            guard AudioObjectGetPropertyData(id, &uidAddr, 0, nil, &uSize, &uid) == noErr else { continue }
+            return uid?.takeRetainedValue() as String?
+        }
+        return nil
     }
 
     private var outputListener: AudioObjectPropertyListenerBlock?
-    private static var defaultOutputAddress = AudioObjectPropertyAddress(
-        mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+    private static var devicesAddress = AudioObjectPropertyAddress(
+        mSelector: kAudioHardwarePropertyDevices,
         mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
 
     private func followOutputChanges() {
         let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in self?.refreshAudioRoute() }
         outputListener = block
-        AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &Self.defaultOutputAddress,
+        AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &Self.devicesAddress,
                                             DispatchQueue.main, block)
     }
 
     private func stopFollowingOutput() {
         guard let block = outputListener else { return }
-        AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &Self.defaultOutputAddress,
+        AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &Self.devicesAddress,
                                                DispatchQueue.main, block)
         outputListener = nil
     }
