@@ -167,7 +167,15 @@ final class MediaSource {
             }
             let traits = (try? await track?.load(.mediaCharacteristics)) ?? []
             let formats = (try? await track?.load(.formatDescriptions)) ?? []
-            isSpatial = traits.contains(.containsStereoMultiviewVideo)
+            // Spatial (MV-HEVC): the track's stereo trait, or failing that the
+            // format's own stereo-eye or multi-layer markers (the trait isn't
+            // set for every spatial file, seen on macOS 26)
+            let extKeys = formats.first.flatMap { CMFormatDescriptionGetExtensions($0) as? [String: Any] }?.keys.sorted() ?? []
+            let stereoMarkers = extKeys.filter {
+                $0.contains("StereoEye") || $0.contains("MVHEVC") || $0.contains("Hero") || $0.contains("lhvC")
+            }
+            isSpatial = traits.contains(.containsStereoMultiviewVideo) || !stereoMarkers.isEmpty
+            print("[media] stereo trait \(traits.contains(.containsStereoMultiviewVideo)), markers \(stereoMarkers)")
             if let desc = formats.first, let exts = CMFormatDescriptionGetExtensions(desc) as? [String: Any],
                let adj = exts["\(kCMFormatDescriptionExtension_HorizontalDisparityAdjustment)"] as? NSNumber {
                 disparityAdjust = Float(max(-10000, min(10000, adj.doubleValue)) / 10000)
