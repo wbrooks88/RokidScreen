@@ -747,12 +747,19 @@ final class App: NSObject, NSApplicationDelegate {
     // waits in the menu bar for them to come back
     func glassesGone() {
         guard capture != nil else { return }
-        print("[app] glasses gone; waiting")
-        closeMedia()
         capture?.stop()
         capture = nil
         panel?.orderOut(nil)
         view?.isPaused = true
+        // Switching between 2D and 3D, some Macs drop the glasses' display
+        // for a moment before it comes back in the new mode: keep the photo
+        // or video and the hidden pointer for that
+        if CACurrentMediaTimeCompat() - modeSwitchedAt < 10 {
+            print("[app] glasses display reconnecting after a 2D/3D switch")
+            return
+        }
+        print("[app] glasses gone; waiting")
+        closeMedia()
         if pointerHidden {
             showSystemPointer()
             pointerHidden = false
@@ -781,7 +788,10 @@ final class App: NSObject, NSApplicationDelegate {
     }
 
     // 0: 2D, 1: 3D side by side, through the vendor request Monado uses
+    var modeSwitchedAt: Double = -100
+
     func setGlassesMode(_ mode: Int) {
+        modeSwitchedAt = CACurrentMediaTimeCompat()
         let tool = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/rokid-mode")
         let p = Process()
         p.executableURL = tool
