@@ -207,6 +207,7 @@ final class MediaSource {
                 p?.seek(to: .zero)
                 p?.play()
             }
+            followOutputChanges()
             p.play()
             onReady?()
         }
@@ -274,12 +275,32 @@ final class MediaSource {
     }
 
     // The glasses' USB audio drops out with their display when switching to
-    // 3D, and the player can stay on the vanished device in silence: send
-    // it to whatever output macOS uses now
+    // 3D, and the player can stay on the vanished device in silence. Follow
+    // the Mac's sound output instead: whatever it is now, and whenever it's
+    // changed (Control Center → Sound)
     func refreshAudioRoute() {
         guard let p = player else { return }
         p.audioOutputDeviceUniqueID = Self.defaultOutputUID()
         print("[media] audio to the current output")
+    }
+
+    private var outputListener: AudioObjectPropertyListenerBlock?
+    private static var defaultOutputAddress = AudioObjectPropertyAddress(
+        mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+        mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+
+    private func followOutputChanges() {
+        let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in self?.refreshAudioRoute() }
+        outputListener = block
+        AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &Self.defaultOutputAddress,
+                                            DispatchQueue.main, block)
+    }
+
+    private func stopFollowingOutput() {
+        guard let block = outputListener else { return }
+        AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &Self.defaultOutputAddress,
+                                               DispatchQueue.main, block)
+        outputListener = nil
     }
 
     static func defaultOutputUID() -> String? {
@@ -309,6 +330,7 @@ final class MediaSource {
     }
 
     func close() {
+        stopFollowingOutput()
         statusObserver = nil
         player?.pause()
         if let loopObserver { NotificationCenter.default.removeObserver(loopObserver) }
