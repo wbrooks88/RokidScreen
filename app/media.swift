@@ -142,6 +142,7 @@ final class MediaSource {
 
     private func openVideo(_ url: URL) {
         isVideo = true
+        openedAt = CACurrentMediaTime()
         let item = AVPlayerItem(url: url)
         let p = AVPlayer(playerItem: item)
         player = p
@@ -203,8 +204,18 @@ final class MediaSource {
     }
 
     // Newest frame for each eye; called every display frame
+    private var openedAt = CACurrentMediaTime()
+    private var reportedStall = false
     func update() {
         guard isVideo, let cache else { return }
+        // No picture a few seconds in: log what the player is doing
+        if left == nil, !reportedStall, CACurrentMediaTime() - openedAt > 4, let p = player, let item = p.currentItem {
+            reportedStall = true
+            let waiting = p.reasonForWaitingToPlay?.rawValue ?? "none"
+            print(String(format: "[media] no picture after 4 s: item status %d, player %d, rate %.1f, waiting %@, time %.1f s, error %@",
+                         item.status.rawValue, p.timeControlStatus.rawValue, p.rate, waiting,
+                         item.currentTime().seconds, item.error?.localizedDescription ?? "none"))
+        }
         let host = CMClockGetTime(CMClockGetHostTimeClock())
         if #available(macOS 14.2, *), let out = stereoOutput as? AVPlayerVideoOutput {
             guard let result = out.taggedBuffers(forHostTime: host),
