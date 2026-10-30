@@ -37,18 +37,25 @@ struct Placement {
     // Height over what square pixels would give
     var stretch: Float = 1
     static let ipd: Float = 0.063
-    // 2D and 3D keep their own size: the 3D desktop is twice as wide
+    // Glasses in 3D: each eye gets its own view
     var stereo = false
-    var key: String { stereo ? "widthDeg3D" : "widthDeg" }
+    // The glasses' own double-wide 3D desktop, curved around you; not in
+    // laptop mode, where the Mac's own screen is shown flat
+    var curved = false
+    var laptop = false
+    // 2D, 3D and laptop mode keep their own size
+    var key: String { laptop ? "widthDegLaptop" : curved ? "widthDeg3D" : "widthDeg" }
 
-    static func load(stereo: Bool = false) -> Placement {
+    static func load(stereo: Bool = false, laptop: Bool = false) -> Placement {
         var p = Placement()
         p.stereo = stereo
+        p.laptop = laptop
+        p.curved = stereo && !laptop
         let d = UserDefaults.standard
         if d.object(forKey: p.key) != nil { p.widthDeg = max(15, min(999, d.float(forKey: p.key))) }
-        else if stereo { p.widthDeg = 82 } // 23° tall: between 72° (too short) and 93° (too much turning), Will's pick
+        else if p.curved { p.widthDeg = 82 } // 23° tall: between 72° (too short) and 93° (too much turning), Will's pick
         // The curved screen sits further off, like a big screen across a room
-        if stereo { p.distance = 3.5 }
+        if p.curved { p.distance = 3.5 }
         return p
     }
 
@@ -76,8 +83,11 @@ final class DesktopCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     var onFirstFrame: (() -> Void)?
     private var gotFirst = false
 
-    init(displayID: CGDirectDisplayID, device: MTLDevice) {
+    let showsCursor: Bool
+
+    init(displayID: CGDirectDisplayID, device: MTLDevice, showsCursor: Bool = false) {
         self.displayID = displayID
+        self.showsCursor = showsCursor
         super.init()
         CVMetalTextureCacheCreate(nil, nil, device, nil, &cache)
     }
@@ -111,8 +121,10 @@ final class DesktopCapture: NSObject, SCStreamOutput, SCStreamDelegate {
                 cfg.colorSpaceName = CGColorSpace.sRGB
                 cfg.minimumFrameInterval = CMTime(value: 1, timescale: 60)
                 cfg.queueDepth = 5
-                // The app draws the pointer where it belongs on the floating screen
-                cfg.showsCursor = false
+                // The app draws the pointer where it belongs on the floating
+                // screen, except in laptop mode, where the pointer lives on the
+                // Mac's own screen and the capture brings it along
+                cfg.showsCursor = self.showsCursor
                 let s = SCStream(filter: filter, configuration: cfg, delegate: self)
                 do {
                     try s.addStreamOutput(self, type: .screen, sampleHandlerQueue: self.queue)
@@ -330,6 +342,8 @@ final class Renderer: NSObject, MTKViewDelegate {
     // Screen held in view (tracking off)
     var holding = false
     var screenFrame = NSRect(x: 0, y: 0, width: 1920, height: 1080)
+    // Off in laptop mode: the capture carries the Mac's own pointer
+    var drawPointer = true
     var predictAhead = 0.025
     private var frames = 0
     private var lastReport = CACurrentMediaTimeCompat()
@@ -399,7 +413,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         let headToScreen = simd_float3x3(screenRot.inverse * headRot)
         let aspect = Float(tex.width) / Float(max(tex.height, 1))
         // The 3D desktop (3840x1080) curves around you; its height still fits the view
-        let curved = placement.stereo && !showingMedia
+        let curved = placement.curved && !showingMedia
         let stretch = curved ? placement.stretch : 1
         placement.widthDeg = min(placement.widthDeg, maxWidthDeg(aspect: aspect / stretch, curved: curved))
         let halfW = curved ? placement.widthDeg * .pi / 360 : tan(placement.widthDeg * .pi / 360)
@@ -414,7 +428,7 @@ final class Renderer: NSObject, MTKViewDelegate {
 
         var u = Uniforms(headToScreen: headToScreen, eye: SIMD4(0, 0, 0, placement.distance), tanHalf: tanHalf,
                          halfSize: SIMD2(halfW, halfW / panelAspect * stretch),
-                         cursorOrigin: showingMedia ? SIMD2(-10, -10) : SIMD2(Float(ox), Float(oy)),
+                         cursorOrigin: showingMedia || !drawPointer ? SIMD2(-10, -10) : SIMD2(Float(ox), Float(oy)),
                          cursorSize: SIMD2(Float(pointer.size.width / fw), Float(pointer.size.height / fh)),
                          aspect: aspect)
 
@@ -542,6 +556,45 @@ final class App: NSObject, NSApplicationDelegate {
     var keys: HotKeys!
     var glassesID: CGDirectDisplayID = 0
     var pointerHidden = false
+    // Laptop mode: the Mac has a screen of its own (a MacBook's), which the
+    // glasses show; they stay in 3D the whole time, so no display switching
+    // (and no macOS mirror/extend prompt) when a spatial video opens or closes
+    var sourceID: CGDirectDisplayID = 0
+    var laptop: Bool { sourceID != 0 }
+    var captureDisplayID: CGDirectDisplayID { laptop ? sourceID : glassesID }
+
+    // Rokid Max 2's display (EDID vendor and product), for when it isn't
+    // listed as a screen of its own
+    static let glassesVendor: UInt32 = 0x3054, glassesModel: UInt32 = 0x4754
+
+    // Glasses mirroring a MacBook's screen don't appear in NSScreen.screens
+    // (only the mirror's main display does): stop the mirroring so they
+    // turn up as a display of their own, which laptop mode then uses
+    func unmirrorHiddenGlasses() -> Bool {
+        var ids = [CGDirectDisplayID](repeating: 0, count: 16)
+        var n: UInt32 = 0
+        CGGetOnlineDisplayList(16, &ids, &n)
+        guard let g = ids.prefix(Int(n)).first(where: {
+            CGDisplayVendorNumber($0) == Self.glassesVendor && CGDisplayModelNumber($0) == Self.glassesModel
+                && CGDisplayMirrorsDisplay($0) != 0
+        }) else { return false }
+        var config: CGDisplayConfigRef?
+        guard CGBeginDisplayConfiguration(&config) == .success else { return false }
+        CGConfigureDisplayMirrorOfDisplay(config, g, kCGNullDirectDisplay)
+        let err = CGCompleteDisplayConfiguration(config, .forSession)
+        print("[app] glasses were mirroring display \(CGDisplayMirrorsDisplay(g)); separated: \(err == .success ? "ok" : "error \(err.rawValue)")")
+        return err == .success
+    }
+
+    // The Mac's own screen: an active display other than the glasses, the
+    // built-in one first
+    func macScreenID() -> CGDirectDisplayID {
+        var ids = [CGDirectDisplayID](repeating: 0, count: 16)
+        var n: UInt32 = 0
+        CGGetActiveDisplayList(16, &ids, &n)
+        let others = ids.prefix(Int(n)).filter { $0 != glassesID && $0 != 0 }
+        return others.first(where: { CGDisplayIsBuiltin($0) != 0 }) ?? others.first ?? 0
+    }
 
     // The glasses' display, found by name
     static func findGlasses() -> (NSScreen, CGDirectDisplayID)? {
@@ -572,6 +625,8 @@ final class App: NSObject, NSApplicationDelegate {
                                                object: nil, queue: .main) { [weak self] _ in self?.screensChanged() }
         if let (screen, id) = Self.findGlasses() {
             startGlasses(screen, id)
+        } else if unmirrorHiddenGlasses() {
+            // they'll turn up in screensChanged
         } else {
             // Stays in the menu bar and starts when the glasses are plugged in
             print("[app] waiting for the glasses")
@@ -583,10 +638,12 @@ final class App: NSObject, NSApplicationDelegate {
     // The glasses are here: cover them with the head-tracked screen
     func startGlasses(_ screen: NSScreen, _ id: CGDirectDisplayID) {
         glassesID = id
-        print("[app] glasses display \(id) \"\(screen.localizedName)\" \(screen.frame)")
+        sourceID = macScreenID()
+        print("[app] glasses display \(id) \"\(screen.localizedName)\" \(screen.frame)"
+            + (laptop ? ", laptop mode: showing display \(sourceID)" : ""))
         let device = MTLCreateSystemDefaultDevice()!
         self.device = device
-        let cap = DesktopCapture(displayID: id, device: device)
+        let cap = DesktopCapture(displayID: captureDisplayID, device: device, showsCursor: laptop)
         capture = cap
 
         let panel = KeyPanel(contentRect: screen.frame, styleMask: [.borderless, .nonactivatingPanel],
@@ -611,7 +668,8 @@ final class App: NSObject, NSApplicationDelegate {
         do {
             let r = try Renderer(device: device, capture: cap, imu: imu, format: v.colorPixelFormat)
             r.screenFrame = screen.frame
-            r.placement = Placement.load(stereo: screen.frame.width / screen.frame.height > 3)
+            r.placement = Placement.load(stereo: screen.frame.width / screen.frame.height > 3, laptop: laptop)
+            r.drawPointer = !laptop
             r.onFrame = { [weak self] in self?.keepPointerHidden() }
             renderer = r
             v.delegate = r
@@ -626,8 +684,9 @@ final class App: NSObject, NSApplicationDelegate {
         cap.excludedWindowID = CGWindowID(panel.windowNumber)
 
         startCapture(cap, recenterAfter: 1.6)
-        // 3D was on when the app last quit: switch the glasses back to it
-        if UserDefaults.standard.bool(forKey: "stereo"), !isStereoDisplay { setGlassesMode(1) }
+        // Laptop mode keeps the glasses in 3D; otherwise 3D (curved wide
+        // screen) comes back if it was on when the app last quit
+        if laptop || UserDefaults.standard.bool(forKey: "stereo"), !isStereoDisplay { setGlassesMode(1) }
     }
 
     func makeMenuAndKeys() {
@@ -670,7 +729,7 @@ final class App: NSObject, NSApplicationDelegate {
             self.view?.isPaused = false
             panel.orderFrontRegardless()
             cap.excludeOwnWindow()
-            if !self.pointerHidden {
+            if !self.pointerHidden, !self.laptop {
                 hideSystemPointer()
                 self.pointerHidden = true
             }
@@ -700,7 +759,7 @@ final class App: NSObject, NSApplicationDelegate {
                   let device = self.device, let r = self.renderer, let panel = self.panel else { return }
             print("[capture] no frames after 4 s; starting capture again")
             cap.stop()
-            let fresh = DesktopCapture(displayID: self.glassesID, device: device)
+            let fresh = DesktopCapture(displayID: self.captureDisplayID, device: device, showsCursor: self.laptop)
             fresh.excludedWindowID = CGWindowID(panel.windowNumber)
             self.capture = fresh
             r.capture = fresh
@@ -724,7 +783,10 @@ final class App: NSObject, NSApplicationDelegate {
     // The glasses switched between 2D and 3D (or another display change):
     // capture the desktop afresh at its new size
     func screensChanged() {
-        guard let (s, id) = Self.findGlasses() else { glassesGone(); return }
+        guard let (s, id) = Self.findGlasses() else {
+            if !unmirrorHiddenGlasses() { glassesGone() }
+            return
+        }
         if renderer == nil {
             // First time the glasses turn up since the app started
             wakeDisplays()
@@ -739,7 +801,13 @@ final class App: NSObject, NSApplicationDelegate {
             renderer?.screenFrame = .zero // capture afresh below
         }
         guard let screen = glassesScreen, let r = renderer, let panel, let view, let device else { return }
-        if !isStereoDisplay, !savedMirrors.isEmpty || !mirrorsWanted.isEmpty {
+        let wasLaptop = laptop
+        sourceID = macScreenID()
+        if laptop != wasLaptop { print("[app] laptop mode \(laptop ? "on: showing display \(sourceID)" : "off")") }
+        // Laptop mode: back to 3D if the glasses came up in 2D (not while a
+        // switch of ours is still settling)
+        if laptop, !isStereoDisplay, CACurrentMediaTimeCompat() - modeSwitchedAt > 10 { setGlassesMode(1) }
+        if !laptop, !isStereoDisplay, !savedMirrors.isEmpty || !mirrorsWanted.isEmpty {
             restoreMirrors()
             // and check again once the display has settled
             for delay in [3.0, 8.0] {
@@ -749,30 +817,36 @@ final class App: NSObject, NSApplicationDelegate {
         // Audio: the glasses' sound device comes and goes with the display
         renderer?.media?.refreshAudioRoute()
         if isStereoDisplay, let mode = CGDisplayCopyDisplayMode(glassesID), mode.width != 3840 { useFullWidthMode(); return }
-        guard screen.frame != r.screenFrame || capture?.displayID != glassesID else { return }
+        guard screen.frame != r.screenFrame || capture?.displayID != captureDisplayID else { return }
         print("[app] glasses display now \(screen.frame)")
         capture?.stop()
         panel.orderOut(nil)
         panel.setFrame(screen.frame, display: false)
         view.frame = NSRect(origin: .zero, size: screen.frame.size)
-        let cap = DesktopCapture(displayID: glassesID, device: device)
+        let cap = DesktopCapture(displayID: captureDisplayID, device: device, showsCursor: laptop)
         cap.excludedWindowID = CGWindowID(panel.windowNumber)
         capture = cap
         r.capture = cap
-        r.screenFrame = screen.frame
+        // The pointer and its coordinates belong to the screen being shown
+        r.screenFrame = laptop ? CGDisplayBoundsInScreenCoords(sourceID) : screen.frame
+        r.drawPointer = !laptop
+        if laptop, pointerHidden {
+            showSystemPointer()
+            pointerHidden = false
+        }
         let stereo = screen.frame.width / screen.frame.height > 3
         if r.media != nil {
             r.placement.stereo = stereo
-            r.desktopPlacement = Placement.load(stereo: stereo)
+            r.desktopPlacement = Placement.load(stereo: stereo, laptop: laptop)
             r.desktopPlacement?.yaw = r.placement.yaw
             r.desktopPlacement?.pitch = r.placement.pitch
         } else {
             let yaw = r.placement.yaw, pitch = r.placement.pitch
-            r.placement = Placement.load(stereo: stereo)
+            r.placement = Placement.load(stereo: stereo, laptop: laptop)
             r.placement.yaw = yaw
             r.placement.pitch = pitch
         }
-        statusItem?.menu?.item(withTitle: "Curved Wide Screen")?.state = r.placement.stereo ? .on : .off
+        statusItem?.menu?.item(withTitle: "Curved Wide Screen")?.state = r.placement.curved ? .on : .off
         startCapture(cap, recenterAfter: r.media != nil ? -1 : 0.3)
     }
 
@@ -865,7 +939,7 @@ final class App: NSObject, NSApplicationDelegate {
     }
 
     func setGlassesMode(_ mode: Int) {
-        if mode == 1, !isStereoDisplay {
+        if mode == 1, !isStereoDisplay, !laptop {
             savedMirrors = currentMirrors()
             if !savedMirrors.isEmpty { print("[app] remembering \(savedMirrors.count) mirrored display(s)") }
         }
@@ -972,6 +1046,11 @@ final class App: NSObject, NSApplicationDelegate {
     }
 
     @objc func menu3D() {
+        if laptop {
+            // The glasses are already in 3D, showing the Mac's own screen
+            alert("Not available in laptop mode", "With the Mac's own screen in the glasses, the curved wide screen isn't available. It's for when the glasses are the Mac's only screen.")
+            return
+        }
         let on = !isStereoDisplay
         UserDefaults.standard.set(on, forKey: "stereo")
         setGlassesMode(on ? 1 : 0)
@@ -994,7 +1073,7 @@ final class App: NSObject, NSApplicationDelegate {
         add("Smaller", "-", #selector(menuSmaller))
         add("Hold Still in View", "h", #selector(menuHold))
         add("Curved Wide Screen", "3", #selector(menu3D))
-        menu.item(withTitle: "Curved Wide Screen")?.state = isStereoDisplay ? .on : .off
+        menu.item(withTitle: "Curved Wide Screen")?.state = isStereoDisplay && !laptop ? .on : .off
         menu.addItem(.separator())
         add("Open Photo or Video…", "o", #selector(menuOpen))
         add("Play/Pause", "p", #selector(menuPause))
@@ -1036,7 +1115,7 @@ final class App: NSObject, NSApplicationDelegate {
 
     func resize(_ factor: Float) {
         guard let r = renderer else { return }
-        let curved = r.placement.stereo && r.media == nil
+        let curved = r.placement.curved && r.media == nil
         let maxW = r.maxWidthDeg(aspect: r.textureAspect / (curved ? r.placement.stretch : 1), curved: curved)
         r.placement.widthDeg = max(15, min(maxW, r.placement.widthDeg * factor))
         if r.media == nil { r.placement.save() }
@@ -1109,3 +1188,12 @@ let delegate = App()
 app.delegate = delegate
 app.setActivationPolicy(.accessory)
 app.run()
+
+// A display's frame in AppKit screen coordinates (origin at the bottom left
+// of the main display), as NSEvent.mouseLocation uses
+func CGDisplayBoundsInScreenCoords(_ id: CGDirectDisplayID) -> NSRect {
+    if let s = NSScreen.screens.first(where: {
+        ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == id
+    }) { return s.frame }
+    return CGDisplayBounds(id)
+}
