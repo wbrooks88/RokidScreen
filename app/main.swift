@@ -825,6 +825,11 @@ final class App: NSObject, NSApplicationDelegate {
             guard let self, let r = self.renderer else { return }
             if r.desktopPlacement == nil { r.desktopPlacement = r.placement }
             r.media = m
+            // A photo or video needs no desktop capture: show the glasses'
+            // window even if capture hasn't started (Screen Recording not
+            // allowed yet, or the Mac was locked)
+            self.view?.isPaused = false
+            self.panel?.orderFrontRegardless()
             r.placement.widthDeg = 999 // as big as fits whole
             r.recenter()
             // 3D for spatial media; back to 2D afterwards unless 3D is the user's choice
@@ -848,6 +853,7 @@ final class App: NSObject, NSApplicationDelegate {
         r.media = nil
         if let d = r.desktopPlacement { r.placement = d }
         r.desktopPlacement = nil
+        if r.capture.texture == nil { panel?.orderOut(nil) }
         panel?.resignKey()
         // Keys go back to the app you were using
         NSApp.deactivate()
